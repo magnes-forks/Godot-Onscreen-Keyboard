@@ -59,6 +59,7 @@ var style_special_keys:StyleBoxFlat = null
 ###########################
 
 signal layout_changed
+signal special_action_requested(action_name: String, target: Control)
 
 ###########################
 ## PANEL 
@@ -69,8 +70,14 @@ func _enter_tree():
 		get_tree().get_root().size_changed.connect(size_changed)
 	_init_keyboard()
 
-#func _exit_tree():
-#    pass
+func _exit_tree():
+	var root := get_tree().get_root() if get_tree() != null else null
+	if root != null and root.size_changed.is_connected(size_changed):
+		root.size_changed.disconnect(size_changed)
+	_target_control = null
+	KeyListHandler = null
+	KeyboardButton = null
+	focus_object = null
 
 #func _process(delta):
 #    pass
@@ -99,6 +106,7 @@ var tween_position
 var tween_speed = .2
 
 var hide_position = Vector2()
+var _target_control: Control = null
 
 func _init_keyboard():
 	if custom_layout_file == null:
@@ -128,6 +136,14 @@ func show():
 
 func hide():
 	_hide_keyboard()
+
+
+func set_target_control(target: Control) -> void:
+	_target_control = target
+
+
+func clear_target_control() -> void:
+	_target_control = null
 
 var released = true
 func _update_auto_display_on_input(event):
@@ -268,6 +284,8 @@ func _trigger_uppercase(key_data):
 func _key_released(key_data):
 	if key_data.has("output"):
 		var key_value = key_data.get("output")
+		if _apply_key_to_target_control(str(key_value)):
+			return
 
 		###########################
 		## DISPATCH InputEvent 
@@ -289,10 +307,26 @@ func _key_released(key_data):
 
 		Input.parse_input_event(input_event_key)
 
-		###########################
-		## DISABLE CAPSLOCK AFTER 
-		###########################
-		_set_caps_lock(false)
+
+func _special_action_released(key_data):
+	var action_name := str(key_data.get("action", "")).strip_edges()
+	if action_name.is_empty():
+		return
+	var target := _resolved_target_control()
+	if target == null:
+		return
+	if _handle_builtin_special_action(action_name, target):
+		return
+	special_action_requested.emit(action_name, target)
+
+
+func _handle_builtin_special_action(action_name: String, target: Control) -> bool:
+	match action_name:
+		"clear_text":
+			if target is LineEdit:
+				_clear_line_edit_text(target as LineEdit)
+				return true
+	return false
 
 
 ###########################
@@ -304,6 +338,16 @@ func _set_key_style(style_name:String, key: Control, style:StyleBoxFlat):
 		key.add_theme_stylebox_override(style_name, style)
 
 
+func _load_icon_texture(path: String):
+	var global_path := ProjectSettings.globalize_path(path)
+	if not FileAccess.file_exists(global_path):
+		return null
+	var image := Image.new()
+	if image.load(global_path) != OK:
+		return null
+	return ImageTexture.create_from_image(image)
+
+
 func _create_keyboard(layout_data):
 	if layout_data == null:
 		print("ERROR. No layout file found")
@@ -312,12 +356,12 @@ func _create_keyboard(layout_data):
 	KeyListHandler = preload("keylist.gd").new()
 	KeyboardButton = preload("keyboard_button.gd")
 
-	var ICON_DELETE = preload("icons/delete.png")
-	var ICON_SHIFT = preload("icons/shift.png")
-	var ICON_LEFT = preload("icons/left.png")
-	var ICON_RIGHT = preload("icons/right.png")
-	var ICON_HIDE = preload("icons/hide.png")
-	var ICON_ENTER = preload("icons/enter.png")
+	var ICON_DELETE = _load_icon_texture("res://addons/onscreenkeyboard/icons/delete.png")
+	var ICON_SHIFT = _load_icon_texture("res://addons/onscreenkeyboard/icons/shift.png")
+	var ICON_LEFT = _load_icon_texture("res://addons/onscreenkeyboard/icons/left.png")
+	var ICON_RIGHT = _load_icon_texture("res://addons/onscreenkeyboard/icons/right.png")
+	var ICON_HIDE = _load_icon_texture("res://addons/onscreenkeyboard/icons/hide.png")
+	var ICON_ENTER = _load_icon_texture("res://addons/onscreenkeyboard/icons/enter.png")
 
 	var data = layout_data
 
@@ -351,15 +395,18 @@ func _create_keyboard(layout_data):
 		# theme override for spacing
 		base_vbox.add_theme_constant_override("separation", separation.y)
 
+		var grid_row := 0
 		for row in layout.get("rows"):
 
 			var key_row = HBoxContainer.new()
 			key_row.size_flags_horizontal = SIZE_EXPAND_FILL
 			key_row.size_flags_vertical = SIZE_EXPAND_FILL
 			key_row.add_theme_constant_override("separation", separation.x)
+			var grid_col := 0
 
 			for key in row.get("keys"):
 				var new_key = KeyboardButton.new(key)
+				var grid_span := _grid_span_for_key(key)
 
 				_set_key_style("normal",new_key, style_normal)
 				_set_key_style("hover",new_key, style_hover)
@@ -381,6 +428,9 @@ func _create_keyboard(layout_data):
 						new_key.released.connect(_switch_layout)
 						_set_key_style("normal",new_key, style_special_keys)
 					elif key.get("type") == "special":
+						_set_key_style("normal",new_key, style_special_keys)
+					elif key.get("type") == "special-action":
+						new_key.released.connect(_special_action_released)
 						_set_key_style("normal",new_key, style_special_keys)
 					elif key.get("type") == "special-shift":
 						new_key.released.connect(_trigger_uppercase)
@@ -416,13 +466,32 @@ func _create_keyboard(layout_data):
 					if font_color_normal != null:
 						new_key.set_icon_color(font_color_normal)
 
+				new_key.set_meta("grid_row", grid_row)
+				new_key.set_meta("grid_col_start", grid_col)
+				new_key.set_meta("grid_col_span", grid_span)
+				new_key.set_meta("grid_col_center", float(grid_col) + float(grid_span) * 0.5)
+				new_key.set_meta("keyboard_layout_name", layout_name)
+
 				key_row.add_child(new_key)
 				keys.push_back(new_key)
+				grid_col += grid_span
 
 			base_vbox.add_child(key_row)
+			grid_row += 1
 
 		layout_container.add_child(base_vbox)
 		index+=1
+
+
+func _grid_span_for_key(key_data: Dictionary) -> int:
+	if key_data.has("nav_span"):
+		return maxi(1, int(key_data.get("nav_span", 1)))
+	if key_data.has("stretch-ratio"):
+		var ratio_value = float(key_data.get("stretch-ratio", 1.0))
+		var rounded_ratio := roundi(ratio_value)
+		if is_equal_approx(ratio_value, float(rounded_ratio)):
+			return maxi(1, rounded_ratio)
+	return 1
 
 
 ###########################
@@ -468,3 +537,91 @@ func is_keyboard_focus_object(focus_object):
 	if focus_object is LineEdit or focus_object is TextEdit:
 		return true
 	return false
+
+
+func _resolved_target_control() -> Control:
+	if _target_control != null and is_instance_valid(_target_control):
+		return _target_control
+	var focus_object = get_viewport().gui_get_focus_owner()
+	if focus_object is Control and is_keyboard_focus_object(focus_object):
+		return focus_object
+	return null
+
+
+func _apply_key_to_target_control(key_value: String) -> bool:
+	var target := _resolved_target_control()
+	if target == null:
+		return false
+	if target is LineEdit:
+		_apply_key_to_line_edit(target as LineEdit, key_value)
+		return true
+	return false
+
+
+func _apply_key_to_line_edit(line_edit: LineEdit, key_value: String) -> void:
+	var previous_text := line_edit.text
+	match key_value:
+		"Backspace":
+			if line_edit.has_selection():
+				line_edit.delete_text(
+					line_edit.get_selection_from_column(),
+					line_edit.get_selection_to_column()
+				)
+				line_edit.deselect()
+				_emit_line_edit_text_changed_if_needed(line_edit, previous_text)
+				return
+			var caret := line_edit.get_caret_column()
+			if caret <= 0:
+				return
+			line_edit.delete_text(caret - 1, caret)
+			line_edit.set_caret_column(caret - 1)
+			_emit_line_edit_text_changed_if_needed(line_edit, previous_text)
+			return
+		"LeftArrow":
+			line_edit.deselect()
+			line_edit.set_caret_column(maxi(0, line_edit.get_caret_column() - 1))
+			return
+		"RightArrow":
+			line_edit.deselect()
+			line_edit.set_caret_column(mini(line_edit.text.length(), line_edit.get_caret_column() + 1))
+			return
+		"Return":
+			return
+
+	var insert_text := _text_value_for_key_output(key_value)
+	if insert_text.is_empty():
+		return
+	if line_edit.has_selection():
+		line_edit.delete_text(
+			line_edit.get_selection_from_column(),
+			line_edit.get_selection_to_column()
+		)
+		line_edit.deselect()
+	line_edit.insert_text_at_caret(insert_text)
+	_emit_line_edit_text_changed_if_needed(line_edit, previous_text)
+
+
+func _clear_line_edit_text(line_edit: LineEdit) -> void:
+	var previous_text := line_edit.text
+	if previous_text.is_empty():
+		line_edit.deselect()
+		line_edit.set_caret_column(0)
+		return
+	line_edit.clear()
+	line_edit.deselect()
+	line_edit.set_caret_column(0)
+	_emit_line_edit_text_changed_if_needed(line_edit, previous_text)
+
+
+func _emit_line_edit_text_changed_if_needed(line_edit: LineEdit, previous_text: String) -> void:
+	if line_edit.text == previous_text:
+		return
+	line_edit.text_changed.emit(line_edit.text)
+
+
+func _text_value_for_key_output(key_value: String) -> String:
+	if key_value == "Space":
+		return " "
+	if key_value.length() != 1:
+		return ""
+	return key_value if uppercase else key_value.to_lower()

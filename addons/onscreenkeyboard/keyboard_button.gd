@@ -60,7 +60,6 @@ func _on_item_rect_changed():
 
 func _on_button_up():
 	released.emit(key_data)
-	release_focus()
 
 
 func _on_button_down():

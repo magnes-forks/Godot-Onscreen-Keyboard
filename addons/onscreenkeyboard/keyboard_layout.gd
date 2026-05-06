@@ -1,6 +1,6 @@
 class_name KeyboardLayout
 
-extends Node
+extends RefCounted
 
 var data:Dictionary = {}
 
